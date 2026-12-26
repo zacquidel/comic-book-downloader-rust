@@ -1,0 +1,5 @@
+/target
+/downloads/*
+!/downloads/.gitkeep
+config.json
+error.log

@@ -1,0 +1,53 @@
+# Comic Book Downloader (Rust)
+
+A Rust rebuild of [`moistfella/comic-book-downloader`](https://github.com/moistfella/comic-book-downloader) with **both a terminal CLI and a native desktop GUI** (`eframe`/`egui`) for searching, downloading, and automatically renaming comics from GetComics.org.
+
+## Features
+
+- **Desktop GUI (`comic-book-downloader-gui`):**
+  - **Search Comic** tab with pagination (`Prev` / `Next`), parsed issue/year badges, and one-click download.
+  - **Search Series** tab with automatic year-grouped series runs, `Scan Deeper` pagination, and issue range downloads.
+  - **Library** tab listing `.cbz`/`.cbr` archives in your active download folder with one-click single or bulk renaming.
+  - **Settings** tab for download folder picker, `ignore_packs`, `auto_rename`, and `check_updates` (auto-saved to `config.json`).
+  - Live progress bar (MB transferred, MB/s, ETA), cancel support, and color-coded activity log.
+- **Terminal CLI (`comic-book-downloader`):**
+  - Interactive single-issue search (`1`), bulk series downloads with background lookahead resolver (`2`), and settings menu (`0`).
+- **Smart Link Resolution:** Checks direct HTTP redirects/headers first (rewriting `pixeldrain.com/u/<id>` to the direct API URL) and falls back to driving a local Chromium-based browser (Chrome, Edge, Brave, Chromium, or cached Playwright Chromium) headlessly over the Chrome DevTools Protocol (CDP) — no Python or Playwright install required.
+- **Duplicate Detection:** Indexes existing `.cbz` and `.cbr` files and skips issues already downloaded.
+
+## Requirements
+
+- Rust toolchain (`cargo`, edition 2024)
+- Active internet connection
+- Optional (for JS redirect fallback only): Google Chrome, Microsoft Edge, Brave, or Chromium installed locally
+
+## Build & Run
+
+```bash
+# Build both CLI and GUI release binaries
+cargo build --release
+
+# Run the GUI
+./target/release/comic-book-downloader-gui   # Windows: .\target\release\comic-book-downloader-gui.exe
+
+# Run the CLI
+./target/release/comic-book-downloader       # Windows: .\target\release\comic-book-downloader.exe
+```
+
+## Tests
+
+```bash
+cargo test
+```
+
+## Notes vs. the Original Python Version
+
+- Self-contained native binaries (no Python virtual environment or Playwright installation required).
+- `downloads/` is created automatically on startup.
+- Download requests use a 30s connect timeout without a total-transfer timeout so large `.cbz`/`.cbr` archives do not time out mid-download.
+- `content-disposition` parsing supports RFC 5987 `filename*=UTF-8''...`, quoted `filename="..."`, and unquoted `filename=...`.
+- The `check_updates` setting is preserved in `config.json` and both settings UIs for compatibility, though checking the upstream Python repo is intentionally omitted.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
