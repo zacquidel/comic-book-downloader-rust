@@ -21,7 +21,11 @@ A Rust rebuild of [`moistfella/comic-book-downloader`](https://github.com/moistf
 - Active internet connection
 - Optional (for JS redirect fallback only): Google Chrome, Microsoft Edge, Brave, or Chromium installed locally
 
-## Build & Run
+## Download
+
+Grab the latest prebuilt Windows (`.zip`) or Linux (`.tar.gz`) binaries — containing both the GUI and CLI — from the [GitHub Releases](https://github.com/zacquidel/comic-book-downloader-rust/releases/latest) page.
+
+## Build from Source
 
 ```bash
 # Build both CLI and GUI release binaries
