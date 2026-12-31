@@ -159,6 +159,51 @@ struct SearchRequest {
     author: String,
     #[serde(default)]
     want: String,
+    #[serde(default)]
+    series: Option<String>,
+    #[serde(default)]
+    issue: Option<String>,
+    #[serde(default)]
+    volume: Option<String>,
+    #[serde(default)]
+    year: Option<serde_json::Value>,
+}
+
+impl SearchRequest {
+    fn year_str(&self) -> Option<String> {
+        match self.year.as_ref()? {
+            serde_json::Value::Number(n) => {
+                let s = n.to_string();
+                utils::is_valid_year(&s).then_some(s)
+            }
+            serde_json::Value::String(s) => {
+                let t = s.trim();
+                utils::is_valid_year(t).then(|| t.to_string())
+            }
+            _ => None,
+        }
+    }
+
+    fn search_query(&self) -> Option<String> {
+        let series = self
+            .series
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let issue = self
+            .issue
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(s) = series {
+            return Some(match issue {
+                Some(i) => format!("{s} {i}"),
+                None => s.to_string(),
+            });
+        }
+        let title = self.title.trim();
+        (!title.is_empty()).then(|| title.to_string())
+    }
 }
 
 #[derive(Serialize)]
@@ -290,18 +335,18 @@ fn handle_search<S: ComicSource>(mut req: Request, state: &AppState<S>) {
         let _ = respond_json(req, 200, &SearchResponse { offers: Vec::new() });
         return;
     }
-    if !want.is_empty() && want != "read" {
+    let is_comic_want = want == "comic";
+    if !want.is_empty() && want != "read" && !is_comic_want {
         let _ = respond_json(req, 400, &serde_json::json!({ "error": "Unsupported want value" }));
         return;
     }
 
-    let title = query.title.trim();
-    if title.is_empty() {
-        let _ = respond_json(req, 400, &serde_json::json!({ "error": "Missing title" }));
+    let Some(search_term) = query.search_query() else {
+        let _ = respond_json(req, 400, &serde_json::json!({ "error": "Missing title or series" }));
         return;
-    }
+    };
 
-    let results = match state.source.search_comics(title) {
+    let mut results = match state.source.search_comics(&search_term) {
         Ok(r) => r,
         Err(e) => {
             let _ = respond_json(
@@ -313,13 +358,49 @@ fn handle_search<S: ComicSource>(mut req: Request, state: &AppState<S>) {
         }
     };
 
+    let req_series = query
+        .series
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let req_issue = query
+        .issue
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let req_year = query.year_str();
+    let req_vol_year = query
+        .volume
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| utils::is_valid_year(v));
+
+    if is_comic_want {
+        // Flicker's comic validator expects single issues; drop multi-issue packs.
+        results.retain(|(post_title, _)| {
+            utils::parse_comic_filename_detailed(post_title, true).is_some()
+        });
+
+        // Rank exact (series, issue, year) matches first when Flicker supplies them.
+        if let (Some(series), Some(issue)) = (req_series, req_issue) {
+            results.sort_by_key(|(post_title, _)| {
+                let exact_issue = utils::match_title_to_issue(post_title, series, issue, true);
+                let year_match = req_year
+                    .as_deref()
+                    .is_some_and(|y| utils::extract_year(post_title).as_deref() == Some(y));
+                (usize::from(!exact_issue), usize::from(!year_match))
+            });
+        }
+    }
+
     let mut offers = Vec::new();
     for (post_title, post_url) in results.into_iter().take(MAX_OFFERS_PER_SEARCH) {
         let clean_title = utils::clean(&post_title);
         if clean_title.is_empty() {
             continue;
         }
-        let (suggested_filename, format) = suggested_comic_filename(&clean_title);
+        let (suggested_filename, format) =
+            suggested_comic_filename_with_hints(&clean_title, req_vol_year, req_year.as_deref());
         let token = state.next_token();
         if let Ok(mut cache) = state.cache.lock() {
             cache.insert(
@@ -430,6 +511,14 @@ fn respond_json<T: Serialize>(req: Request, status: u16, payload: &T) -> Result<
 
 /// Formats a GetComics post title into a Robin-friendly `.cbz`/`.cbr` filename.
 pub fn suggested_comic_filename(post_title: &str) -> (String, String) {
+    suggested_comic_filename_with_hints(post_title, None, None)
+}
+
+fn suggested_comic_filename_with_hints(
+    post_title: &str,
+    series_start_year_hint: Option<&str>,
+    fallback_year_hint: Option<&str>,
+) -> (String, String) {
     let ext = if post_title.to_lowercase().contains(".cbr") {
         ".cbr"
     } else {
@@ -438,8 +527,13 @@ pub fn suggested_comic_filename(post_title: &str) -> (String, String) {
     let format = ext.trim_start_matches('.').to_string();
 
     if let Some((series, vol, subtitle, year)) = utils::parse_volume_filename(post_title) {
+        let yr = if utils::is_valid_year(&year) {
+            year.as_str()
+        } else {
+            fallback_year_hint.unwrap_or("Unknown")
+        };
         return (
-            utils::format_volume_name(&series, &vol, &subtitle, &year, ext),
+            utils::format_volume_name(&series, &vol, &subtitle, yr, ext),
             format,
         );
     }
@@ -447,14 +541,13 @@ pub fn suggested_comic_filename(post_title: &str) -> (String, String) {
     if let Some(parsed) = utils::parse_comic_filename_detailed(post_title, false)
         && !parsed.series.is_empty()
     {
+        let start = parsed
+            .series_start_year
+            .as_deref()
+            .or(series_start_year_hint);
+        let year = parsed.year.as_deref().or(fallback_year_hint);
         return (
-            utils::format_comic_name(
-                &parsed.series,
-                parsed.series_start_year.as_deref(),
-                &parsed.issue,
-                parsed.year.as_deref(),
-                ext,
-            ),
+            utils::format_comic_name(&parsed.series, start, &parsed.issue, year, ext),
             format,
         );
     }
@@ -638,6 +731,50 @@ mod tests {
             .send()
             .unwrap();
         assert_eq!(resp.status().as_u16(), 502);
+    }
+
+    #[test]
+    fn test_flicker_connector_comic_want_filters_packs_and_ranks_exact_issue() {
+        let base = start_test_server(
+            MockSource {
+                results: Ok(vec![
+                    (
+                        "Sky #1-5 (2021)".to_string(),
+                        "https://getcomics.org/other/sky-pack/".to_string(),
+                    ),
+                    (
+                        "Sky #3 (2021)".to_string(),
+                        "https://getcomics.org/other/sky-3/".to_string(),
+                    ),
+                    (
+                        "Sky #2 (2021)".to_string(),
+                        "https://getcomics.org/other/sky-2/".to_string(),
+                    ),
+                ]),
+                payload: b"PK\x03\x04comic".to_vec(),
+            },
+            None,
+        );
+        let client = reqwest::blocking::Client::new();
+        let resp: Value = client
+            .post(format!("{base}/search"))
+            .json(&serde_json::json!({
+                "want": "comic",
+                "series": "Sky",
+                "issue": "2",
+                "volume": "2020",
+                "year": 2021,
+                "title": "Sky #2"
+            }))
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+        let offers = resp["offers"].as_array().unwrap();
+        // Pack filtered out; exact issue #2 ranked first with volume start year preserved.
+        assert_eq!(offers.len(), 2);
+        assert_eq!(offers[0]["title"], "Sky #2 (2021)");
+        assert_eq!(offers[0]["files"][0]["name"], "Sky (2020) #002 (2021).cbz");
     }
 
     #[test]

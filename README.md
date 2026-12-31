@@ -51,7 +51,7 @@ You can run the downloader as a Flicker custom source (`Your own source` in Flic
 In Flicker, add **Your own source** pointing to `http://127.0.0.1:8741` (and the same key if set). The connector implements:
 
 - `GET /hello` — returns `{"name": "GetComics"}`
-- `POST /search` — searches GetComics for `want: "read"` (returns empty offers for `"listen"`) and returns Robin-friendly filenames with local `/files/<id>` links
+- `POST /search` — searches GetComics for `want: "read"` or `want: "comic"` (supporting `series`, `issue`, `volume`, `year`, and `title`, filtering multi-issue packs on `want: "comic"`, and returning empty offers for `"listen"`) with Robin-friendly filenames and local `/files/<id>` links
 - `GET /files/<id>` — resolves the GetComics/MediaFire/Pixeldrain mirror on demand, verifies ZIP/RAR comic headers, and streams the `.cbz`/`.cbr` back to Flicker
 
 ## Tests
