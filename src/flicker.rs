@@ -1,0 +1,656 @@
+//! Flicker custom source connector (`CONNECTORS.md`).
+//!
+//! Exposes GetComics search and direct-download resolution over Flicker's
+//! three-endpoint HTTP JSON protocol:
+//! - `GET /hello` -> `{"name": "GetComics"}`
+//! - `POST /search` -> `{"offers": [...]}`
+//! - `GET /files/<id>` -> streams the resolved `.cbz`/`.cbr` archive
+
+use crate::downloader::Downloader;
+use crate::utils;
+use anyhow::{Context, Result, anyhow};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
+use std::io::{Cursor, Read};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
+
+pub const DEFAULT_BIND: &str = "127.0.0.1:8741";
+const MAX_SEARCH_BODY_BYTES: usize = 8192;
+const MAX_OFFERS_PER_SEARCH: usize = 15;
+const MAX_CACHED_OFFERS: usize = 512;
+
+#[derive(Debug, Clone)]
+pub struct FlickerConfig {
+    pub bind: String,
+    pub key: Option<String>,
+    pub name: String,
+}
+
+impl Default for FlickerConfig {
+    fn default() -> Self {
+        Self {
+            bind: DEFAULT_BIND.to_string(),
+            key: None,
+            name: "GetComics".to_string(),
+        }
+    }
+}
+
+pub struct OpenedComic {
+    pub reader: Box<dyn Read + Send>,
+    pub content_length: Option<usize>,
+    pub content_type: &'static str,
+    pub filename: String,
+}
+
+pub trait ComicSource: Send + Sync + 'static {
+    fn search_comics(&self, query: &str) -> Result<Vec<(String, String)>>;
+    fn open_comic(&self, post_url: &str, suggested_filename: &str) -> Result<OpenedComic>;
+}
+
+impl ComicSource for Downloader {
+    fn search_comics(&self, query: &str) -> Result<Vec<(String, String)>> {
+        let q = utils::preprocess_search_query(query);
+        self.search(&q, 1)
+    }
+
+    fn open_comic(&self, post_url: &str, suggested_filename: &str) -> Result<OpenedComic> {
+        let links = self.get_download_links(post_url)?;
+        if links.is_empty() {
+            return Err(anyhow!("No download links found on post"));
+        }
+
+        let mut last_err: Option<anyhow::Error> = None;
+        for dlds in links {
+            let direct = match self.resolve_dlds(&dlds) {
+                Ok(Some(url)) => url,
+                Ok(None) => continue,
+                Err(e) => {
+                    last_err = Some(e);
+                    continue;
+                }
+            };
+
+            match self.open_download_stream(&direct) {
+                Ok(mut resp) => {
+                    let total_len = resp.content_length().and_then(|n| usize::try_from(n).ok());
+                    let mut prefix = Vec::with_capacity(68);
+                    let mut buf = [0u8; 68];
+                    let mut read_failed = false;
+                    while prefix.len() < 68 {
+                        match resp.read(&mut buf[..68 - prefix.len()]) {
+                            Ok(0) => break,
+                            Ok(n) => prefix.extend_from_slice(&buf[..n]),
+                            Err(e) => {
+                                last_err = Some(e.into());
+                                read_failed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if read_failed {
+                        continue;
+                    }
+
+                    let Some((content_type, ext)) = sniff_comic_header(&prefix) else {
+                        last_err = Some(anyhow!("Upstream returned non-comic content"));
+                        continue;
+                    };
+
+                    let filename = replace_comic_ext(suggested_filename, ext);
+                    let reader: Box<dyn Read + Send> = Box::new(Cursor::new(prefix).chain(resp));
+                    return Ok(OpenedComic {
+                        reader,
+                        content_length: total_len,
+                        content_type,
+                        filename,
+                    });
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| anyhow!("Could not resolve a valid comic download")))
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CachedOffer {
+    post_url: String,
+    suggested_filename: String,
+}
+
+#[derive(Default)]
+struct OfferCache {
+    map: HashMap<String, CachedOffer>,
+    order: VecDeque<String>,
+}
+
+impl OfferCache {
+    fn insert(&mut self, token: String, offer: CachedOffer) {
+        if self.map.contains_key(&token) {
+            self.map.insert(token, offer);
+            return;
+        }
+        while self.order.len() >= MAX_CACHED_OFFERS {
+            if let Some(old) = self.order.pop_front() {
+                self.map.remove(&old);
+            }
+        }
+        self.order.push_back(token.clone());
+        self.map.insert(token, offer);
+    }
+
+    fn get(&self, token: &str) -> Option<CachedOffer> {
+        self.map.get(token).cloned()
+    }
+}
+
+#[derive(Deserialize)]
+struct SearchRequest {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    author: String,
+    #[serde(default)]
+    want: String,
+}
+
+#[derive(Serialize)]
+struct SearchResponse {
+    offers: Vec<FlickerOffer>,
+}
+
+#[derive(Serialize)]
+struct FlickerOffer {
+    title: String,
+    format: String,
+    files: Vec<FlickerFile>,
+}
+
+#[derive(Serialize)]
+struct FlickerFile {
+    name: String,
+    url: String,
+}
+
+struct AppState<S: ComicSource> {
+    source: S,
+    config: FlickerConfig,
+    cache: Mutex<OfferCache>,
+    next_id: AtomicU64,
+}
+
+impl<S: ComicSource> AppState<S> {
+    fn new(source: S, config: FlickerConfig) -> Self {
+        Self {
+            source,
+            config,
+            cache: Mutex::new(OfferCache::default()),
+            next_id: AtomicU64::new(1),
+        }
+    }
+
+    fn next_token(&self) -> String {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        format!("c{id}")
+    }
+}
+
+/// Starts the Flicker custom source HTTP server and blocks until terminated.
+pub fn serve(config: FlickerConfig) -> Result<()> {
+    let dl = Downloader::new()?;
+    let server = Server::http(&config.bind)
+        .map_err(|e| anyhow!("Failed to bind Flicker connector on {}: {e}", config.bind))?;
+    let actual_addr = server.server_addr();
+
+    println!("Flicker custom source '{}' listening on http://{actual_addr}", config.name);
+    if config.key.as_deref().is_some_and(|k| !k.is_empty()) {
+        println!("Bearer key auth: enabled");
+    } else {
+        println!("Bearer key auth: disabled (local loopback use only)");
+    }
+    println!("\nIn Flicker -> Connections -> Add -> Your own source:");
+    println!("  Address: http://{actual_addr}");
+    println!("  Press Ctrl+C to stop.\n");
+
+    serve_with_server(server, dl, config)
+}
+
+fn serve_with_server<S: ComicSource>(
+    server: Server,
+    source: S,
+    config: FlickerConfig,
+) -> Result<()> {
+    let state = Arc::new(AppState::new(source, config));
+    for request in server.incoming_requests() {
+        let state = Arc::clone(&state);
+        std::thread::spawn(move || {
+            handle_request(request, &state);
+        });
+    }
+    Ok(())
+}
+
+fn handle_request<S: ComicSource>(req: Request, state: &AppState<S>) {
+    if !is_authorized(&req, state.config.key.as_deref()) {
+        let _ = respond_json(
+            req,
+            401,
+            &serde_json::json!({ "error": "Unauthorized" }),
+        );
+        return;
+    }
+
+    let url_path = req.url().split('?').next().unwrap_or(req.url()).to_string();
+    match (req.method(), url_path.as_str()) {
+        (&Method::Get, "/hello") => {
+            let _ = respond_json(req, 200, &serde_json::json!({ "name": state.config.name }));
+        }
+        (&Method::Post, "/search") => {
+            handle_search(req, state);
+        }
+        (&Method::Get, path) if path.starts_with("/files/") => {
+            let token = path.trim_start_matches("/files/");
+            handle_file(req, state, token);
+        }
+        _ => {
+            let _ = respond_json(req, 404, &serde_json::json!({ "error": "Not found" }));
+        }
+    }
+}
+
+fn handle_search<S: ComicSource>(mut req: Request, state: &AppState<S>) {
+    let mut body = Vec::new();
+    let read_ok = req
+        .as_reader()
+        .take((MAX_SEARCH_BODY_BYTES + 1) as u64)
+        .read_to_end(&mut body)
+        .is_ok();
+    if !read_ok || body.len() > MAX_SEARCH_BODY_BYTES {
+        let _ = respond_json(req, 400, &serde_json::json!({ "error": "Invalid request body" }));
+        return;
+    }
+
+    let query: SearchRequest = match serde_json::from_slice(&body) {
+        Ok(q) => q,
+        Err(_) => {
+            let _ = respond_json(req, 400, &serde_json::json!({ "error": "Invalid JSON" }));
+            return;
+        }
+    };
+
+    let want = query.want.trim().to_ascii_lowercase();
+    if want == "listen" {
+        let _ = respond_json(req, 200, &SearchResponse { offers: Vec::new() });
+        return;
+    }
+    if !want.is_empty() && want != "read" {
+        let _ = respond_json(req, 400, &serde_json::json!({ "error": "Unsupported want value" }));
+        return;
+    }
+
+    let title = query.title.trim();
+    if title.is_empty() {
+        let _ = respond_json(req, 400, &serde_json::json!({ "error": "Missing title" }));
+        return;
+    }
+
+    let results = match state.source.search_comics(title) {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = respond_json(
+                req,
+                502,
+                &serde_json::json!({ "error": format!("Upstream search failed: {e}") }),
+            );
+            return;
+        }
+    };
+
+    let mut offers = Vec::new();
+    for (post_title, post_url) in results.into_iter().take(MAX_OFFERS_PER_SEARCH) {
+        let clean_title = utils::clean(&post_title);
+        if clean_title.is_empty() {
+            continue;
+        }
+        let (suggested_filename, format) = suggested_comic_filename(&clean_title);
+        let token = state.next_token();
+        if let Ok(mut cache) = state.cache.lock() {
+            cache.insert(
+                token.clone(),
+                CachedOffer {
+                    post_url,
+                    suggested_filename: suggested_filename.clone(),
+                },
+            );
+        }
+        offers.push(FlickerOffer {
+            title: clean_title,
+            format,
+            files: vec![FlickerFile {
+                name: suggested_filename,
+                url: format!("/files/{token}"),
+            }],
+        });
+    }
+
+    let _ = respond_json(req, 200, &SearchResponse { offers });
+}
+
+/// Validates bearer token in constant time when a key is configured.
+fn is_authorized(req: &Request, expected_key: Option<&str>) -> bool {
+    let Some(expected) = expected_key.filter(|k| !k.is_empty()) else {
+        return true;
+    };
+    let expected_header = format!("Bearer {expected}");
+    let Some(actual) = req
+        .headers()
+        .iter()
+        .find(|h| h.field.equiv("Authorization"))
+        .map(|h| h.value.as_str())
+    else {
+        return false;
+    };
+    constant_time_eq(actual.as_bytes(), expected_header.as_bytes())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn handle_file<S: ComicSource>(req: Request, state: &AppState<S>, token: &str) {
+    if token.is_empty() || token.contains('/') || token.contains("..") {
+        let _ = respond_json(req, 404, &serde_json::json!({ "error": "Not found" }));
+        return;
+    }
+
+    let cached = state.cache.lock().ok().and_then(|c| c.get(token));
+    let Some(offer) = cached else {
+        let _ = respond_json(req, 404, &serde_json::json!({ "error": "Offer not found" }));
+        return;
+    };
+
+    match state
+        .source
+        .open_comic(&offer.post_url, &offer.suggested_filename)
+    {
+        Ok(opened) => {
+            let mut headers = Vec::new();
+            if let Ok(ct) = Header::from_bytes("Content-Type", opened.content_type) {
+                headers.push(ct);
+            }
+            let safe_name = opened.filename.replace(['"', '\r', '\n'], "");
+            if let Ok(cd) = Header::from_bytes(
+                "Content-Disposition",
+                format!("attachment; filename=\"{safe_name}\""),
+            ) {
+                headers.push(cd);
+            }
+            let resp = Response::new(
+                StatusCode(200),
+                headers,
+                opened.reader,
+                opened.content_length,
+                None,
+            );
+            let _ = req.respond(resp);
+        }
+        Err(e) => {
+            let _ = respond_json(
+                req,
+                502,
+                &serde_json::json!({ "error": format!("Upstream download failed: {e}") }),
+            );
+        }
+    }
+}
+
+fn respond_json<T: Serialize>(req: Request, status: u16, payload: &T) -> Result<()> {
+    let bytes = serde_json::to_vec(payload).context("JSON serialization failed")?;
+    let ct = Header::from_bytes("Content-Type", "application/json")
+        .map_err(|_| anyhow!("Invalid Content-Type header"))?;
+    let resp = Response::from_data(bytes)
+        .with_status_code(StatusCode(status))
+        .with_header(ct);
+    req.respond(resp).context("Failed to send HTTP response")
+}
+
+/// Formats a GetComics post title into a Robin-friendly `.cbz`/`.cbr` filename.
+pub fn suggested_comic_filename(post_title: &str) -> (String, String) {
+    let ext = if post_title.to_lowercase().contains(".cbr") {
+        ".cbr"
+    } else {
+        ".cbz"
+    };
+    let format = ext.trim_start_matches('.').to_string();
+
+    if let Some((series, vol, subtitle, year)) = utils::parse_volume_filename(post_title) {
+        return (
+            utils::format_volume_name(&series, &vol, &subtitle, &year, ext),
+            format,
+        );
+    }
+
+    if let Some(parsed) = utils::parse_comic_filename_detailed(post_title, false)
+        && !parsed.series.is_empty()
+    {
+        return (
+            utils::format_comic_name(
+                &parsed.series,
+                parsed.series_start_year.as_deref(),
+                &parsed.issue,
+                parsed.year.as_deref(),
+                ext,
+            ),
+            format,
+        );
+    }
+
+    let base = utils::sanitize_filename_component(post_title);
+    let stem = if base.is_empty() {
+        "comic".to_string()
+    } else {
+        base
+    };
+    (format!("{stem}{ext}"), format)
+}
+
+/// Sniffs leading archive bytes to verify a real ZIP/CBZ or RAR/CBR file (rejecting HTML pages).
+pub fn sniff_comic_header(head: &[u8]) -> Option<(&'static str, &'static str)> {
+    if head.is_empty() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(head).trim_start().to_lowercase();
+    if text.starts_with("<!doctype html") || text.starts_with("<html") {
+        return None;
+    }
+    if head.starts_with(b"PK\x03\x04") {
+        return Some(("application/vnd.comicbook+zip", ".cbz"));
+    }
+    if head.starts_with(b"Rar!") {
+        return Some(("application/vnd.comicbook-rar", ".cbr"));
+    }
+    None
+}
+
+fn replace_comic_ext(filename: &str, ext: &str) -> String {
+    let lower = filename.to_lowercase();
+    if lower.ends_with(".cbz") || lower.ends_with(".cbr") {
+        format!("{}{ext}", &filename[..filename.len() - 4])
+    } else {
+        format!("{filename}{ext}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+
+    struct MockSource {
+        results: Result<Vec<(String, String)>, String>,
+        payload: Vec<u8>,
+    }
+
+    impl ComicSource for MockSource {
+        fn search_comics(&self, _query: &str) -> Result<Vec<(String, String)>> {
+            match &self.results {
+                Ok(r) => Ok(r.clone()),
+                Err(e) => Err(anyhow!("{e}")),
+            }
+        }
+
+        fn open_comic(&self, _post_url: &str, suggested_filename: &str) -> Result<OpenedComic> {
+            let (ct, ext) =
+                sniff_comic_header(&self.payload).ok_or_else(|| anyhow!("invalid comic"))?;
+            Ok(OpenedComic {
+                reader: Box::new(Cursor::new(self.payload.clone())),
+                content_length: Some(self.payload.len()),
+                content_type: ct,
+                filename: replace_comic_ext(suggested_filename, ext),
+            })
+        }
+    }
+
+    fn start_test_server(source: MockSource, key: Option<&str>) -> String {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_string();
+        let cfg = FlickerConfig {
+            bind: addr.clone(),
+            key: key.map(str::to_string),
+            name: "GetComics".to_string(),
+        };
+        std::thread::spawn(move || {
+            let _ = serve_with_server(server, source, cfg);
+        });
+        format!("http://{addr}")
+    }
+
+    #[test]
+    fn test_flicker_connector_hello_search_download_and_auth() {
+        let mut fake_cbz = b"PK\x03\x04".to_vec();
+        fake_cbz.extend_from_slice(b"comic-page-bytes");
+        let base = start_test_server(
+            MockSource {
+                results: Ok(vec![(
+                    "Ultimate Spider-Man #1 (2024)".to_string(),
+                    "https://getcomics.org/marvel/ultimate-spider-man-1/".to_string(),
+                )]),
+                payload: fake_cbz.clone(),
+            },
+            Some("secret-token"),
+        );
+
+        let client = reqwest::blocking::Client::new();
+
+        // Missing auth -> 401
+        let unauth = client.get(format!("{base}/hello")).send().unwrap();
+        assert_eq!(unauth.status().as_u16(), 401);
+
+        // Authorized /hello -> 200 {"name": "GetComics"}
+        let hello: Value = client
+            .get(format!("{base}/hello"))
+            .header("Authorization", "Bearer secret-token")
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+        assert_eq!(hello["name"], "GetComics");
+
+        // want: "listen" -> empty offers
+        let listen: Value = client
+            .post(format!("{base}/search"))
+            .header("Authorization", "Bearer secret-token")
+            .json(&serde_json::json!({"title": "Ultimate Spider-Man", "author": "", "want": "listen"}))
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+        assert_eq!(listen["offers"].as_array().unwrap().len(), 0);
+
+        // want: "read" -> returns Robin-friendly offer with relative /files/<token>
+        let search: Value = client
+            .post(format!("{base}/search"))
+            .header("Authorization", "Bearer secret-token")
+            .json(&serde_json::json!({"title": "Ultimate Spider-Man", "author": "", "want": "read"}))
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+        let offers = search["offers"].as_array().unwrap();
+        assert_eq!(offers.len(), 1);
+        assert_eq!(offers[0]["format"], "cbz");
+        let file = &offers[0]["files"][0];
+        assert_eq!(file["name"], "Ultimate Spider-Man #001 (2024).cbz");
+        let rel_url = file["url"].as_str().unwrap();
+        assert!(rel_url.starts_with("/files/"));
+
+        // Fetch file bytes via /files/<token>
+        let dl = client
+            .get(format!("{base}{rel_url}"))
+            .header("Authorization", "Bearer secret-token")
+            .send()
+            .unwrap();
+        assert_eq!(dl.status().as_u16(), 200);
+        assert_eq!(
+            dl.headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("application/vnd.comicbook+zip")
+        );
+        assert_eq!(dl.bytes().unwrap().as_ref(), fake_cbz.as_slice());
+
+        // Unknown file token -> 404
+        let missing = client
+            .get(format!("{base}/files/does-not-exist"))
+            .header("Authorization", "Bearer secret-token")
+            .send()
+            .unwrap();
+        assert_eq!(missing.status().as_u16(), 404);
+    }
+
+    #[test]
+    fn test_flicker_connector_upstream_failure_returns_502() {
+        let base = start_test_server(
+            MockSource {
+                results: Err("upstream timeout".to_string()),
+                payload: Vec::new(),
+            },
+            None,
+        );
+        let client = reqwest::blocking::Client::new();
+        let resp = client
+            .post(format!("{base}/search"))
+            .json(&serde_json::json!({"title": "Batman", "author": "", "want": "read"}))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 502);
+    }
+
+    #[test]
+    fn test_sniff_comic_header_rejects_html() {
+        assert_eq!(
+            sniff_comic_header(b"PK\x03\x04abc"),
+            Some(("application/vnd.comicbook+zip", ".cbz"))
+        );
+        assert_eq!(
+            sniff_comic_header(b"Rar!\x1a\x07\x01\x00"),
+            Some(("application/vnd.comicbook-rar", ".cbr"))
+        );
+        assert_eq!(sniff_comic_header(b"<!DOCTYPE html><html>"), None);
+        assert_eq!(sniff_comic_header(b""), None);
+    }
+}

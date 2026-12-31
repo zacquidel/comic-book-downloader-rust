@@ -12,6 +12,7 @@ A Rust rebuild of [`moistfella/comic-book-downloader`](https://github.com/moistf
   - Live progress bar (MB transferred, MB/s, ETA), cancel support, and color-coded activity log.
 - **Terminal CLI (`comic-book-downloader`):**
   - Interactive single-issue search (`1`), bulk series downloads with background lookahead resolver (`2`), and settings menu (`0`).
+  - **Flicker Custom Source mode (`comic-book-downloader flicker`):** Exposes GetComics over Flicker's `CONNECTORS.md` HTTP JSON API (`GET /hello`, `POST /search`, `GET /files/<id>`) so Flicker can search and fetch comics directly into Robin.
 - **Smart Link Resolution:** Checks direct HTTP redirects/headers first (rewriting `pixeldrain.com/u/<id>` to the direct API URL) and falls back to driving a local Chromium-based browser (Chrome, Edge, Brave, Chromium, or cached Playwright Chromium) headlessly over the Chrome DevTools Protocol (CDP) — no Python or Playwright install required.
 - **Duplicate Detection:** Indexes existing `.cbz` and `.cbr` files and skips issues already downloaded.
 
@@ -37,6 +38,21 @@ cargo build --release
 # Run the CLI
 ./target/release/comic-book-downloader       # Windows: .\target\release\comic-book-downloader.exe
 ```
+
+## Flicker Connector
+
+You can run the downloader as a Flicker custom source (`Your own source` in Flicker's **Connections**):
+
+```bash
+# Start on loopback (default 127.0.0.1:8741) with an optional Bearer key
+./target/release/comic-book-downloader flicker --bind 127.0.0.1:8741 --key your-secret-key
+```
+
+In Flicker, add **Your own source** pointing to `http://127.0.0.1:8741` (and the same key if set). The connector implements:
+
+- `GET /hello` — returns `{"name": "GetComics"}`
+- `POST /search` — searches GetComics for `want: "read"` (returns empty offers for `"listen"`) and returns Robin-friendly filenames with local `/files/<id>` links
+- `GET /files/<id>` — resolves the GetComics/MediaFire/Pixeldrain mirror on demand, verifies ZIP/RAR comic headers, and streams the `.cbz`/`.cbr` back to Flicker
 
 ## Tests
 

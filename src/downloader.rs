@@ -196,6 +196,47 @@ impl Downloader {
         resolve_via_cdp(&self.client, url)
     }
 
+    /// Opens a streaming HTTP response for a resolved direct download URL,
+    /// retrying once on transient 429/5xx errors.
+    pub fn open_download_stream(&self, url: &str) -> Result<reqwest::blocking::Response> {
+        let mut attempt = 0u8;
+        loop {
+            let r = self
+                .client
+                .get(url)
+                .header(REFERER, format!("{BASE_URL}/"))
+                .send()
+                .with_context(|| format!("Network error connecting to {}", url_host(url)))?;
+
+            let status = r.status();
+            if status.is_success() {
+                return Ok(r);
+            }
+
+            let code = status.as_u16();
+            let is_transient = matches!(code, 429 | 500 | 502 | 503 | 504);
+            if is_transient && attempt == 0 {
+                attempt += 1;
+                let wait_secs = r
+                    .headers()
+                    .get(RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(2)
+                    .clamp(1, 5);
+                std::thread::sleep(Duration::from_secs(wait_secs));
+                continue;
+            }
+
+            return Err(anyhow!(
+                "HTTP {} ({}) from {}",
+                code,
+                status.canonical_reason().unwrap_or("Error"),
+                url_host(url)
+            ));
+        }
+    }
+
     pub fn download(&self, url: &str, download_dir: &Path) -> Result<PathBuf> {
         let mut printed_header = false;
         let path = self.download_with_progress(url, download_dir, None, |p| {
