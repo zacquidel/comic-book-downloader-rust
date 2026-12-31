@@ -216,17 +216,27 @@ pub fn download_issue(dl: &Downloader, raw_query: &str) {
         .unwrap_or("unknown");
     println!("Downloaded {saved_name}\n");
 
-    let rename = prompt("Rename downloaded file? (y/n): ").trim().to_lowercase();
-    if rename == "y" {
+    let config = utils::load_config();
+    let should_rename = config.auto_rename
+        || prompt("Rename downloaded file? (y/n): ")
+            .trim()
+            .eq_ignore_ascii_case("y");
+    if should_rename {
         let fallback_year = utils::extract_year(&selected_title);
-        rename_downloaded_file(
+        let new_path = rename_downloaded_file(
             &mut indexes,
             download_dir,
             &path,
+            None,
             fallback_year.as_deref(),
-            true,
+            config.ignore_packs,
             None,
         );
+        if new_path != path
+            && let Some(new_name) = new_path.file_name().and_then(|s| s.to_str())
+        {
+            println!("Renamed to: {new_name}");
+        }
     }
 
     pause("\nDownload complete.\n\nPress Enter...");
@@ -596,19 +606,35 @@ pub fn download_series(dl: &Downloader, raw_query: &str) {
         println!("{}. {name}", i + 1);
     }
 
-    let rename = prompt("\nRename all downloaded files? (y/n): ")
-        .trim()
-        .to_lowercase();
-    if rename == "y" {
+    let config = utils::load_config();
+    let should_rename = config.auto_rename
+        || prompt("\nRename all downloaded files? (y/n): ")
+            .trim()
+            .eq_ignore_ascii_case("y");
+    if should_rename {
+        let start_year = selected_series.start_year.map(|y| y.to_string());
+        let mut renamed = 0usize;
         for path in &mut downloaded_files {
-            *path = rename_downloaded_file(
+            let new_path = rename_downloaded_file(
                 &mut indexes,
                 download_dir,
                 path,
+                start_year.as_deref(),
                 last_year.as_deref(),
                 ignore_packs,
                 Some(&selected_series.issues),
             );
+            if new_path != *path {
+                renamed += 1;
+            }
+            *path = new_path;
+        }
+        if config.auto_rename && renamed > 0 {
+            println!("\nAuto-renamed {renamed} file(s) for Robin:");
+            for (i, p) in downloaded_files.iter().enumerate() {
+                let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("unknown");
+                println!("{}. {name}", i + 1);
+            }
         }
     }
 
@@ -637,9 +663,15 @@ pub fn show_settings() {
         } else {
             "Disabled"
         };
+        let auto_rename_status = if config.auto_rename {
+            "Enabled"
+        } else {
+            "Disabled"
+        };
         println!("Settings\n");
         println!("1. Check for updates on startup: {updates_status}");
         println!("2. Ignore multi-issue packs: {packs_status}");
+        println!("3. Auto-rename downloaded files (Robin format): {auto_rename_status}");
         println!("\nB = Back to main menu");
         let choice = prompt("\nChoice: ").trim().to_lowercase();
         match choice.as_str() {
@@ -649,6 +681,10 @@ pub fn show_settings() {
             }
             "2" => {
                 config.ignore_packs = !config.ignore_packs;
+                utils::save_config(&config);
+            }
+            "3" => {
+                config.auto_rename = !config.auto_rename;
                 utils::save_config(&config);
             }
             "b" => break,

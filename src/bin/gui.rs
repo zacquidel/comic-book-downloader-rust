@@ -537,6 +537,7 @@ impl ComicApp {
                                 &mut indexes,
                                 &download_dir,
                                 &path,
+                                None,
                                 fallback_year.as_deref(),
                                 ignore_packs,
                                 None,
@@ -816,10 +817,12 @@ impl ComicApp {
                                 last_year = Some(y);
                             }
                             if auto_rename {
+                                let start_year = series.start_year.map(|y| y.to_string());
                                 path = rename_downloaded_file(
                                     &mut indexes,
                                     &download_dir,
                                     &path,
+                                    start_year.as_deref(),
                                     last_year.as_deref(),
                                     ignore_packs,
                                     Some(&series.issues),
@@ -1785,6 +1788,7 @@ impl ComicApp {
                                 &dir,
                                 &item.path,
                                 None,
+                                None,
                                 self.config.ignore_packs,
                                 None,
                             );
@@ -1866,6 +1870,7 @@ impl ComicApp {
                 &dir,
                 &path,
                 None,
+                None,
                 self.config.ignore_packs,
                 None,
             );
@@ -1933,7 +1938,7 @@ impl ComicApp {
                 if ui
                     .checkbox(
                         &mut self.config.auto_rename,
-                        "Automatically rename downloaded files (e.g. Series #1 (2024).cbz)",
+                        "Automatically rename downloaded files for Robin (e.g. Series (2024) #001 (2024).cbz)",
                     )
                     .changed()
                 {
@@ -2075,14 +2080,34 @@ fn describe_library_file(
 
     if let Some((series, vol, subtitle, year)) = utils::parse_volume_filename(filename) {
         let suggested = utils::format_volume_name(&series, &vol, &subtitle, &year, &ext);
-        let summary = format!("{series} — Vol. {vol} ({year})");
+        let summary = if utils::is_valid_year(&year) {
+            format!("{series} — Vol. {vol} ({year})")
+        } else {
+            format!("{series} — Vol. {vol}")
+        };
         return (summary, Some(suggested));
     }
-    if let Some((comic, issue, year)) = utils::parse_comic_filename(filename, ignore_packs)
-        && !comic.is_empty()
+    if let Some(parsed) = utils::parse_comic_filename_detailed(filename, ignore_packs)
+        && !parsed.series.is_empty()
     {
-        let suggested = format!("{comic} #{} ({year}){ext}", utils::normalize_issue(&issue));
-        let summary = format!("{comic} — Issue #{issue} ({year})");
+        let suggested = utils::format_comic_name(
+            &parsed.series,
+            parsed.series_start_year.as_deref(),
+            &parsed.issue,
+            parsed.year.as_deref(),
+            &ext,
+        );
+        let year_label = match (&parsed.series_start_year, &parsed.year) {
+            (Some(s), Some(y)) if s != y => format!(" ({s} / {y})"),
+            (Some(s), _) => format!(" ({s})"),
+            (None, Some(y)) => format!(" ({y})"),
+            (None, None) => String::new(),
+        };
+        let summary = format!(
+            "{} — Issue #{}{year_label}",
+            parsed.series,
+            utils::format_issue_number(&parsed.issue)
+        );
         return (summary, Some(suggested));
     }
     ("Unparsed archive".to_string(), None)

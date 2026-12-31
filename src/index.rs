@@ -169,23 +169,38 @@ pub fn extract_raw_filename(url: &str) -> String {
     name
 }
 
-pub fn rename_file(download_dir: &Path, path: &Path, comic: &str, issue: &str, year: &str) -> PathBuf {
+pub fn rename_file(
+    download_dir: &Path,
+    path: &Path,
+    comic: &str,
+    series_start_year: Option<&str>,
+    issue: &str,
+    year: Option<&str>,
+) -> PathBuf {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| format!(".{}", e.to_lowercase()))
         .filter(|e| e == ".cbz" || e == ".cbr")
         .unwrap_or_else(|| ".cbz".to_string());
-    let new_name = format!("{} #{} ({}){}", comic, utils::normalize_issue(issue), year, ext);
-    let new_path = download_dir.join(new_name);
-    let _ = fs::rename(path, &new_path);
-    new_path
+    let new_name = utils::format_comic_name(comic, series_start_year, issue, year, &ext);
+    let target_dir = path.parent().unwrap_or(download_dir);
+    let new_path = target_dir.join(new_name);
+    if new_path == path {
+        return path.to_path_buf();
+    }
+    if fs::rename(path, &new_path).is_ok() {
+        new_path
+    } else {
+        path.to_path_buf()
+    }
 }
 
 pub fn rename_downloaded_file(
     indexes: &mut FileIndexes,
     download_dir: &Path,
     path: &Path,
+    series_start_year: Option<&str>,
     fallback_year: Option<&str>,
     ignore_packs: bool,
     issue_years: Option<&std::collections::BTreeMap<i64, Option<i32>>>,
@@ -193,6 +208,7 @@ pub fn rename_downloaded_file(
     let Some(base) = path.file_name().and_then(|s| s.to_str()) else {
         return path.to_path_buf();
     };
+    let target_dir = path.parent().unwrap_or(download_dir);
 
     if let Some((series, vol_num, subtitle, mut year)) = utils::parse_volume_filename(base) {
         if year == "Unknown" {
@@ -204,31 +220,97 @@ pub fn rename_downloaded_file(
             .map(|e| format!(".{e}"))
             .unwrap_or_else(|| ".cbz".to_string());
         let new_name = utils::format_volume_name(&series, &vol_num, &subtitle, &year, &ext);
-        let new_path = download_dir.join(new_name);
-        indexes.remove_file(path);
-        let _ = fs::rename(path, &new_path);
-        indexes.add_file(&new_path);
-        return new_path;
+        let new_path = target_dir.join(new_name);
+        if new_path == path {
+            return path.to_path_buf();
+        }
+        if fs::rename(path, &new_path).is_ok() {
+            indexes.remove_file(path);
+            indexes.add_file(&new_path);
+            return new_path;
+        }
+        return path.to_path_buf();
     }
 
-    if let Some((comic, issue, mut year)) = utils::parse_comic_filename(base, ignore_packs) {
-        if year == "Unknown" {
-            let issue_y = issue
+    if let Some(parsed) = utils::parse_comic_filename_detailed(base, ignore_packs) {
+        let mut year = parsed.year;
+        if year.is_none() {
+            let issue_y = parsed
+                .issue
                 .parse::<i64>()
                 .ok()
                 .and_then(|n| issue_years.and_then(|m| m.get(&n).copied().flatten()));
             year = issue_y
                 .map(|y| y.to_string())
-                .or_else(|| fallback_year.map(|s| s.to_string()))
-                .unwrap_or_else(|| "Unknown".to_string());
+                .or_else(|| fallback_year.filter(|y| utils::is_valid_year(y)).map(str::to_string));
         }
-        if !comic.is_empty() {
-            indexes.remove_file(path);
-            let new_path = rename_file(download_dir, path, &comic, &issue, &year);
-            indexes.add_file(&new_path);
+        let start_year = parsed
+            .series_start_year
+            .as_deref()
+            .filter(|y| utils::is_valid_year(y))
+            .or_else(|| series_start_year.filter(|y| utils::is_valid_year(y)));
+
+        if !parsed.series.is_empty() {
+            let new_path = rename_file(
+                target_dir,
+                path,
+                &parsed.series,
+                start_year,
+                &parsed.issue,
+                year.as_deref(),
+            );
+            if new_path != path {
+                indexes.remove_file(path);
+                indexes.add_file(&new_path);
+            }
             return new_path;
         }
     }
 
     path.to_path_buf()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn test_rename_downloaded_file_with_series_start_year_is_robin_friendly() {
+        let dir = std::env::temp_dir().join(format!(
+            "cb_dl_robin_rename_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let src = dir.join("Lucifer_008_(2001)_(Digital)_(Zone-Empire).cbz");
+        fs::write(&src, b"test").unwrap();
+
+        let mut indexes = FileIndexes::build(&dir);
+        let mut issue_years = BTreeMap::new();
+        issue_years.insert(8, Some(2001));
+
+        let renamed = rename_downloaded_file(
+            &mut indexes,
+            &dir,
+            &src,
+            Some("2000"),
+            Some("2001"),
+            true,
+            Some(&issue_years),
+        );
+        assert_eq!(
+            renamed.file_name().and_then(|s| s.to_str()),
+            Some("Lucifer (2000) #008 (2001).cbz")
+        );
+        assert!(renamed.exists());
+        assert!(!src.exists());
+
+        // Calling rename again on the already-renamed file is a clean no-op.
+        let again = rename_downloaded_file(&mut indexes, &dir, &renamed, None, None, true, None);
+        assert_eq!(again, renamed);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

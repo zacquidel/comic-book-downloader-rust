@@ -12,7 +12,7 @@ pub struct Config {
     pub check_updates: bool,
     #[serde(default = "default_true")]
     pub ignore_packs: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub auto_rename: bool,
     #[serde(default = "default_download_dir")]
     pub download_dir: String,
@@ -31,7 +31,7 @@ impl Default for Config {
         Self {
             check_updates: true,
             ignore_packs: true,
-            auto_rename: false,
+            auto_rename: true,
             download_dir: default_download_dir(),
         }
     }
@@ -56,8 +56,9 @@ pub fn save_config(config: &Config) {
 static WS_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").unwrap());
 static NON_ALNUM_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[^a-z0-9]+").unwrap());
 static YEAR_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\((\d{4})\)").unwrap());
+static INVALID_FILENAME_CHARS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"[:*?"<>|/\\]"#).unwrap());
 static EXT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\.(cbz|cbr)$").unwrap());
-static PARENS_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s*\([^)]*\)").unwrap());
 static PARENS_OR_BRACKETS_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\s*(?:\([^)]*\)|\[[^\]]*\])").unwrap());
 static HASH_ISSUE_RE: LazyLock<Regex> =
@@ -155,43 +156,119 @@ pub fn normalize_issue(issue: &str) -> String {
             return n.to_string();
         }
     }
+    if let Some((whole, frac)) = s.split_once('.')
+        && !whole.is_empty()
+        && !frac.is_empty()
+        && whole.bytes().all(|b| b.is_ascii_digit())
+        && frac.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(n) = whole.parse::<u64>()
+    {
+        return format!("{n}.{frac}");
+    }
     s.to_string()
+}
+
+/// Formats an issue number with 3-digit zero padding on its whole-number part
+/// (`"1"` -> `"001"`, `"12.5"` -> `"012.5"`, `"1000"` -> `"1000"`).
+pub fn format_issue_number(issue: &str) -> String {
+    let norm = normalize_issue(issue);
+    if !norm.is_empty() && norm.bytes().all(|b| b.is_ascii_digit()) {
+        if let Ok(n) = norm.parse::<u64>() {
+            return format!("{n:03}");
+        }
+    }
+    if let Some((whole, frac)) = norm.split_once('.')
+        && !whole.is_empty()
+        && !frac.is_empty()
+        && whole.bytes().all(|b| b.is_ascii_digit())
+        && frac.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(n) = whole.parse::<u64>()
+    {
+        return format!("{n:03}.{frac}");
+    }
+    norm
+}
+
+pub fn is_valid_year(year: &str) -> bool {
+    let y = year.trim();
+    y.len() == 4
+        && y.bytes().all(|b| b.is_ascii_digit())
+        && y.parse::<u16>().is_ok_and(|n| (1900..=2099).contains(&n))
+}
+
+pub fn sanitize_filename_component(name: &str) -> String {
+    clean(&INVALID_FILENAME_CHARS.replace_all(&name.replace('_', " "), ""))
 }
 
 pub fn extract_year(filename: &str) -> Option<String> {
     YEAR_RE
-        .captures(filename)
-        .and_then(|c| c.get(1))
-        .map(|m| m.as_str().to_string())
+        .captures_iter(filename)
+        .filter_map(|c| c.get(1).map(|m| m.as_str()))
+        .find(|y| is_valid_year(y))
+        .map(str::to_string)
 }
 
 fn trim_series_name(s: &str) -> String {
-    s.trim_matches(|c: char| matches!(c, ' ' | '-' | '_' | '–' | '—' | ':'))
-        .to_string()
+    clean(
+        s.replace('_', " ")
+            .trim_matches(|c: char| matches!(c, ' ' | '-' | '_' | '–' | '—' | ':')),
+    )
 }
 
-/// Returns `(series, issue, year)` where `year` is `"Unknown"` if not found.
-pub fn parse_comic_filename(
-    filename: &str,
-    ignore_packs: bool,
-) -> Option<(String, String, String)> {
-    let name = EXT_RE.replace(filename, "");
-    let year = extract_year(&name);
-    let name_clean = PARENS_RE.replace_all(&name, "").trim().to_string();
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedComic {
+    pub series: String,
+    pub series_start_year: Option<String>,
+    pub issue: String,
+    pub year: Option<String>,
+}
 
-    if let Some(cap) = HASH_ISSUE_RE.captures(&name_clean) {
+/// Parses a comic filename into series, optional series start year (e.g. `Lucifer (2000) #008 (2001)`),
+/// normalized issue number, and optional issue publication year.
+pub fn parse_comic_filename_detailed(filename: &str, ignore_packs: bool) -> Option<ParsedComic> {
+    let name = EXT_RE.replace(filename, "");
+    let name_spaced = name.replace('_', " ");
+
+    if let Some(cap) = HASH_ISSUE_RE.captures(&name_spaced) {
         let full = cap.get(0).unwrap();
-        let after = &name_clean[full.end()..];
-        if ignore_packs && PACK_AFTER_RE.is_match(after) {
+        let before_raw = &name_spaced[..full.start()];
+        let after_raw = &name_spaced[full.end()..];
+        let after_clean = PARENS_OR_BRACKETS_RE
+            .replace_all(after_raw, "")
+            .trim()
+            .to_string();
+        if ignore_packs && PACK_AFTER_RE.is_match(&after_clean) {
             return None;
         }
+
+        let series_start_year = YEAR_RE
+            .captures_iter(before_raw)
+            .filter_map(|c| c.get(1).map(|m| m.as_str()))
+            .filter(|y| is_valid_year(y))
+            .last()
+            .map(str::to_string);
+        let year = YEAR_RE
+            .captures_iter(after_raw)
+            .filter_map(|c| c.get(1).map(|m| m.as_str()))
+            .find(|y| is_valid_year(y))
+            .map(str::to_string);
+
+        let before_clean = PARENS_OR_BRACKETS_RE.replace_all(before_raw, "");
+        let series = trim_series_name(&before_clean);
         let issue = normalize_issue(cap.get(1).unwrap().as_str());
-        let series = trim_series_name(&name_clean[..full.start()]);
-        return Some((series, issue, year.unwrap_or_else(|| "Unknown".to_string())));
+        return Some(ParsedComic {
+            series,
+            series_start_year,
+            issue,
+            year,
+        });
     }
 
-    let search_clean = name_clean.replace('_', " ");
-    let numbers: Vec<regex::Match<'_>> = NUMBER_RE.find_iter(&search_clean).collect();
+    let name_clean = PARENS_OR_BRACKETS_RE
+        .replace_all(&name_spaced, "")
+        .trim()
+        .to_string();
+    let numbers: Vec<regex::Match<'_>> = NUMBER_RE.find_iter(&name_clean).collect();
     if numbers.is_empty() {
         return None;
     }
@@ -212,7 +289,7 @@ pub fn parse_comic_filename(
 
     if idx > 0 {
         let prev = numbers[idx - 1];
-        let between = &search_clean[prev.end()..last.start()];
+        let between = &name_clean[prev.end()..last.start()];
         let prev_val = prev.as_str().parse::<f64>().ok();
         let last_val = last.as_str().parse::<f64>().ok();
         if PACK_BETWEEN_RE.is_match(between)
@@ -227,7 +304,68 @@ pub fn parse_comic_filename(
     }
 
     let series = trim_series_name(&name_clean[..last.start()]);
-    Some((series, issue, year.unwrap_or_else(|| "Unknown".to_string())))
+    let years: Vec<String> = YEAR_RE
+        .captures_iter(&name_spaced)
+        .filter_map(|c| c.get(1).map(|m| m.as_str()))
+        .filter(|y| is_valid_year(y))
+        .map(str::to_string)
+        .collect();
+    let (series_start_year, year) = match years.len() {
+        0 => (None, None),
+        1 => (None, Some(years[0].clone())),
+        _ => (Some(years[0].clone()), Some(years[years.len() - 1].clone())),
+    };
+
+    Some(ParsedComic {
+        series,
+        series_start_year,
+        issue,
+        year,
+    })
+}
+
+/// Returns `(series, issue, year)` where `year` is `"Unknown"` if not found.
+pub fn parse_comic_filename(
+    filename: &str,
+    ignore_packs: bool,
+) -> Option<(String, String, String)> {
+    let parsed = parse_comic_filename_detailed(filename, ignore_packs)?;
+    let year = parsed
+        .year
+        .or(parsed.series_start_year)
+        .unwrap_or_else(|| "Unknown".to_string());
+    Some((parsed.series, parsed.issue, year))
+}
+
+/// Formats a single-issue comic filename in a Robin-friendly layout:
+/// - With series start year and issue year: `Series (2000) #008 (2001).cbz`
+/// - With only series start year: `Series (2000) #008.cbz`
+/// - With only issue year: `Series #008 (2001).cbz`
+/// - Without any year: `Series #008.cbz`
+pub fn format_comic_name(
+    series: &str,
+    series_start_year: Option<&str>,
+    issue: &str,
+    issue_year: Option<&str>,
+    ext: &str,
+) -> String {
+    let ext_lower = ext.to_lowercase();
+    let ext_clean = if ext_lower == ".cbz" || ext_lower == ".cbr" {
+        ext_lower.as_str()
+    } else {
+        ".cbz"
+    };
+    let series_clean = sanitize_filename_component(series);
+    let issue_padded = format_issue_number(issue);
+    let start = series_start_year.map(str::trim).filter(|y| is_valid_year(y));
+    let yr = issue_year.map(str::trim).filter(|y| is_valid_year(y));
+
+    match (start, yr) {
+        (Some(s), Some(y)) => format!("{series_clean} ({s}) #{issue_padded} ({y}){ext_clean}"),
+        (Some(s), None) => format!("{series_clean} ({s}) #{issue_padded}{ext_clean}"),
+        (None, Some(y)) => format!("{series_clean} #{issue_padded} ({y}){ext_clean}"),
+        (None, None) => format!("{series_clean} #{issue_padded}{ext_clean}"),
+    }
 }
 
 /// Returns `(series, vol_num, subtitle, year)`.
@@ -282,10 +420,18 @@ pub fn format_volume_name(
     } else {
         ".cbz"
     };
-    if !subtitle.is_empty() {
-        format!("{series} Vol. {vol_num} - {subtitle} ({year}){ext_clean}")
+    let series_clean = sanitize_filename_component(series);
+    let subtitle_clean = sanitize_filename_component(subtitle);
+    let vol_clean = normalize_issue(vol_num);
+    let year_suffix = if is_valid_year(year) {
+        format!(" ({})", year.trim())
     } else {
-        format!("{series} Vol. {vol_num} ({year}){ext_clean}")
+        String::new()
+    };
+    if !subtitle_clean.is_empty() {
+        format!("{series_clean} Vol. {vol_clean} - {subtitle_clean}{year_suffix}{ext_clean}")
+    } else {
+        format!("{series_clean} Vol. {vol_clean}{year_suffix}{ext_clean}")
     }
 }
 
@@ -513,5 +659,58 @@ mod tests {
         assert_eq!(preprocess_search_query("SuperSons"), "Super Sons");
         assert_eq!(preprocess_search_query("spiderman"), "spider man");
         assert_eq!(preprocess_search_query("xmen"), "x-men");
+    }
+
+    #[test]
+    fn test_robin_friendly_formatting_and_roundtrip() {
+        assert!(Config::default().auto_rename);
+
+        assert_eq!(format_issue_number("1"), "001");
+        assert_eq!(format_issue_number("012"), "012");
+        assert_eq!(format_issue_number("12.5"), "012.5");
+        assert_eq!(format_issue_number("1000"), "1000");
+
+        assert_eq!(
+            format_comic_name("Lucifer", Some("2000"), "8", Some("2001"), ".cbz"),
+            "Lucifer (2000) #008 (2001).cbz"
+        );
+        assert_eq!(
+            format_comic_name("Ultimate_Spider-Man", None, "1", Some("2024"), ".cbz"),
+            "Ultimate Spider-Man #001 (2024).cbz"
+        );
+        assert_eq!(
+            format_comic_name("Batman: Year One", None, "1", Some("Unknown"), ".cbr"),
+            "Batman Year One #001.cbr"
+        );
+        assert_eq!(
+            format_volume_name("Saga", "01", "", "Unknown", ".cbz"),
+            "Saga Vol. 1.cbz"
+        );
+
+        let parsed =
+            parse_comic_filename_detailed("Lucifer (2000) #008 (2001).cbz", true).unwrap();
+        assert_eq!(parsed.series, "Lucifer");
+        assert_eq!(parsed.series_start_year.as_deref(), Some("2000"));
+        assert_eq!(parsed.issue, "8");
+        assert_eq!(parsed.year.as_deref(), Some("2001"));
+        assert_eq!(
+            format_comic_name(
+                &parsed.series,
+                parsed.series_start_year.as_deref(),
+                &parsed.issue,
+                parsed.year.as_deref(),
+                ".cbz",
+            ),
+            "Lucifer (2000) #008 (2001).cbz"
+        );
+
+        let underscored = parse_comic_filename_detailed(
+            "Ultimate_Spider-Man_001_(2024)_(Digital)_[Zone-Empire].cbz",
+            true,
+        )
+        .unwrap();
+        assert_eq!(underscored.series, "Ultimate Spider-Man");
+        assert_eq!(underscored.issue, "1");
+        assert_eq!(underscored.year.as_deref(), Some("2024"));
     }
 }
