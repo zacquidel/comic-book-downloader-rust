@@ -19,6 +19,8 @@ It is **not** part of Robin core. Keep the three-repo MidwestHarbor ecosystem sp
 2. **Flicker Custom Source protocol (`src/flicker.rs`, matching `MidwestHarbor/flicker` `CONNECTORS.md`):**
    - `GET /hello` → `{"name": "GetComics"}`
    - `POST /search` → accepts `want: "read"` and `want: "comic"` (with optional `series`, `issue`, `volume`, `year`, `title`), returns `{"offers": []}` for `want: "listen"`, returns `5xx` on upstream failure (never an empty list on error), filters multi-issue packs on `want: "comic"`, and returns relative `/files/<id>` URLs on the connector's own origin.
+   - Offer facts (`series`, `issue`, `volume`, `year`, file name) come only from the post, never from the request. Put a series start year in `volume`, not in a comic offer's title or file name, because Flicker reads two years as a conflict.
+   - Check the real archive type of the best matches during a search. Leave `format` out when it is unknown, and never stream a file under the wrong extension.
    - `GET /files/<id>` → resolves mirrors on demand, sniffs leading ZIP/RAR magic bytes (rejecting HTML pages), and streams the archive.
    - Support optional `Authorization: Bearer <key>` auth.
 

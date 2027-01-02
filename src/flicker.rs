@@ -6,20 +6,25 @@
 //! - `POST /search` -> `{"offers": [...]}`
 //! - `GET /files/<id>` -> streams the resolved `.cbz`/`.cbr` archive
 
-use crate::downloader::Downloader;
+use crate::downloader::{Downloader, HttpLink};
 use crate::utils;
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::io::{Cursor, Read};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
 pub const DEFAULT_BIND: &str = "127.0.0.1:8741";
 const MAX_SEARCH_BODY_BYTES: usize = 8192;
 const MAX_OFFERS_PER_SEARCH: usize = 15;
 const MAX_CACHED_OFFERS: usize = 512;
+/// How many of the best matches have their real archive type checked during a search.
+const MAX_FORMAT_CHECKS: usize = 3;
+/// Flicker waits 60 seconds for a search, so leave plenty of room.
+const FORMAT_CHECK_BUDGET: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone)]
 pub struct FlickerConfig {
@@ -48,12 +53,30 @@ pub struct OpenedComic {
 pub trait ComicSource: Send + Sync + 'static {
     fn search_comics(&self, query: &str) -> Result<Vec<(String, String)>>;
     fn open_comic(&self, post_url: &str, suggested_filename: &str) -> Result<OpenedComic>;
+    /// Reads only the start of the file to learn its real type (`".cbz"` or `".cbr"`).
+    fn check_format(&self, post_url: &str) -> Option<&'static str>;
 }
 
 impl ComicSource for Downloader {
     fn search_comics(&self, query: &str) -> Result<Vec<(String, String)>> {
         let q = utils::preprocess_search_query(query);
         self.search(&q, 1)
+    }
+
+    fn check_format(&self, post_url: &str) -> Option<&'static str> {
+        for link in self.get_download_links(post_url).ok()? {
+            // A search must not start a browser, so skip links that need one.
+            let HttpLink::Direct(direct) = self.resolve_http(&link) else {
+                continue;
+            };
+            if let Ok(mut resp) = self.open_download_stream(&direct)
+                && let Ok(head) = read_head(&mut resp)
+                && let Some((_, ext)) = sniff_comic_header(&head)
+            {
+                return Some(ext);
+            }
+        }
+        None
     }
 
     fn open_comic(&self, post_url: &str, suggested_filename: &str) -> Result<OpenedComic> {
@@ -76,23 +99,13 @@ impl ComicSource for Downloader {
             match self.open_download_stream(&direct) {
                 Ok(mut resp) => {
                     let total_len = resp.content_length().and_then(|n| usize::try_from(n).ok());
-                    let mut prefix = Vec::with_capacity(68);
-                    let mut buf = [0u8; 68];
-                    let mut read_failed = false;
-                    while prefix.len() < 68 {
-                        match resp.read(&mut buf[..68 - prefix.len()]) {
-                            Ok(0) => break,
-                            Ok(n) => prefix.extend_from_slice(&buf[..n]),
-                            Err(e) => {
-                                last_err = Some(e.into());
-                                read_failed = true;
-                                break;
-                            }
+                    let prefix = match read_head(&mut resp) {
+                        Ok(head) => head,
+                        Err(e) => {
+                            last_err = Some(e.into());
+                            continue;
                         }
-                    }
-                    if read_failed {
-                        continue;
-                    }
+                    };
 
                     let Some((content_type, ext)) = sniff_comic_header(&prefix) else {
                         last_err = Some(anyhow!("Upstream returned non-comic content"));
@@ -116,6 +129,13 @@ impl ComicSource for Downloader {
 
         Err(last_err.unwrap_or_else(|| anyhow!("Could not resolve a valid comic download")))
     }
+}
+
+/// Reads up to the first 68 bytes, enough to recognize an archive or a web page.
+fn read_head(reader: &mut impl Read) -> std::io::Result<Vec<u8>> {
+    let mut head = Vec::with_capacity(68);
+    reader.take(68).read_to_end(&mut head)?;
+    Ok(head)
 }
 
 #[derive(Debug, Clone)]
@@ -164,8 +184,6 @@ struct SearchRequest {
     #[serde(default)]
     issue: Option<String>,
     #[serde(default)]
-    volume: Option<String>,
-    #[serde(default)]
     year: Option<serde_json::Value>,
 }
 
@@ -211,11 +229,29 @@ struct SearchResponse {
     offers: Vec<FlickerOffer>,
 }
 
+/// `series`, `issue`, `volume` and `year` come only from the post itself, never from the
+/// request: Flicker uses them as evidence that this copy is the one that was asked for.
 #[derive(Serialize)]
 struct FlickerOffer {
     title: String,
-    format: String,
+    /// Left out when the archive type could not be checked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    format: Option<&'static str>,
+    #[serde(flatten)]
+    facts: ComicFacts,
     files: Vec<FlickerFile>,
+}
+
+#[derive(Serialize, Default)]
+struct ComicFacts {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    series: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    issue: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    volume: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    year: Option<u16>,
 }
 
 #[derive(Serialize)]
@@ -228,6 +264,8 @@ struct AppState<S: ComicSource> {
     source: S,
     config: FlickerConfig,
     cache: Mutex<OfferCache>,
+    /// Real archive type by post address, learned from searches and downloads.
+    formats: Mutex<HashMap<String, &'static str>>,
     next_id: AtomicU64,
 }
 
@@ -237,6 +275,7 @@ impl<S: ComicSource> AppState<S> {
             source,
             config,
             cache: Mutex::new(OfferCache::default()),
+            formats: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
         }
     }
@@ -244,6 +283,45 @@ impl<S: ComicSource> AppState<S> {
     fn next_token(&self) -> String {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         format!("c{id}")
+    }
+
+    fn known_format(&self, post_url: &str) -> Option<&'static str> {
+        self.formats.lock().ok()?.get(post_url).copied()
+    }
+
+    fn remember_format(&self, post_url: &str, ext: &'static str) {
+        if let Ok(mut formats) = self.formats.lock() {
+            if formats.len() >= MAX_CACHED_OFFERS {
+                formats.clear();
+            }
+            formats.insert(post_url.to_string(), ext);
+        }
+    }
+
+    /// Checks several posts at once. Those that miss the deadline stay unknown for now.
+    fn check_formats(self: &Arc<Self>, post_urls: Vec<String>) {
+        let (tx, rx) = mpsc::channel();
+        let mut waiting = 0;
+        for url in post_urls {
+            if self.known_format(&url).is_some() {
+                continue;
+            }
+            waiting += 1;
+            let (state, tx) = (Arc::clone(self), tx.clone());
+            std::thread::spawn(move || {
+                if let Some(ext) = state.source.check_format(&url) {
+                    state.remember_format(&url, ext);
+                }
+                let _ = tx.send(());
+            });
+        }
+        let deadline = Instant::now() + FORMAT_CHECK_BUDGET;
+        for _ in 0..waiting {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if rx.recv_timeout(left).is_err() {
+                break;
+            }
+        }
     }
 }
 
@@ -282,7 +360,7 @@ fn serve_with_server<S: ComicSource>(
     Ok(())
 }
 
-fn handle_request<S: ComicSource>(req: Request, state: &AppState<S>) {
+fn handle_request<S: ComicSource>(req: Request, state: &Arc<AppState<S>>) {
     if !is_authorized(&req, state.config.key.as_deref()) {
         let _ = respond_json(
             req,
@@ -310,7 +388,7 @@ fn handle_request<S: ComicSource>(req: Request, state: &AppState<S>) {
     }
 }
 
-fn handle_search<S: ComicSource>(mut req: Request, state: &AppState<S>) {
+fn handle_search<S: ComicSource>(mut req: Request, state: &Arc<AppState<S>>) {
     let mut body = Vec::new();
     let read_ok = req
         .as_reader()
@@ -369,22 +447,18 @@ fn handle_search<S: ComicSource>(mut req: Request, state: &AppState<S>) {
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let req_year = query.year_str();
-    let req_vol_year = query
-        .volume
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| utils::is_valid_year(v));
 
     if is_comic_want {
-        // Flicker's comic validator expects single issues; drop multi-issue packs.
+        // Flicker's comic validator expects single issues; drop packs and collected volumes.
         results.retain(|(post_title, _)| {
-            utils::parse_comic_filename_detailed(post_title, true).is_some()
+            utils::parse_volume_filename(post_title).is_none()
+                && utils::parse_comic_filename_detailed(post_title, true).is_some()
         });
 
         // Rank exact (series, issue, year) matches first when Flicker supplies them.
         if let (Some(series), Some(issue)) = (req_series, req_issue) {
             results.sort_by_key(|(post_title, _)| {
-                let exact_issue = utils::match_title_to_issue(post_title, series, issue, true);
+                let exact_issue = is_requested_issue(post_title, series, issue);
                 let year_match = req_year
                     .as_deref()
                     .is_some_and(|y| utils::extract_year(post_title).as_deref() == Some(y));
@@ -393,14 +467,35 @@ fn handle_search<S: ComicSource>(mut req: Request, state: &AppState<S>) {
         }
     }
 
+    results.truncate(MAX_OFFERS_PER_SEARCH);
+
+    let to_check = results
+        .iter()
+        .filter(|(post_title, _)| match (is_comic_want, req_series, req_issue) {
+            (true, Some(series), Some(issue)) => {
+                is_requested_issue(post_title, series, issue)
+            }
+            _ => true,
+        })
+        .take(MAX_FORMAT_CHECKS)
+        .map(|(_, post_url)| post_url.clone())
+        .collect();
+    state.check_formats(to_check);
+
     let mut offers = Vec::new();
-    for (post_title, post_url) in results.into_iter().take(MAX_OFFERS_PER_SEARCH) {
+    for (post_title, post_url) in results {
         let clean_title = utils::clean(&post_title);
         if clean_title.is_empty() {
             continue;
         }
-        let (suggested_filename, format) =
-            suggested_comic_filename_with_hints(&clean_title, req_vol_year, req_year.as_deref());
+        let format = state.known_format(&post_url);
+        let ext = format.unwrap_or_else(|| guess_ext(&clean_title));
+        let (title, suggested_filename, facts) = if is_comic_want {
+            describe_issue(&clean_title, ext)
+        } else {
+            let name = suggested_comic_filename(&clean_title, ext);
+            (clean_title, name, ComicFacts::default())
+        };
         let token = state.next_token();
         if let Ok(mut cache) = state.cache.lock() {
             cache.insert(
@@ -412,8 +507,9 @@ fn handle_search<S: ComicSource>(mut req: Request, state: &AppState<S>) {
             );
         }
         offers.push(FlickerOffer {
-            title: clean_title,
-            format,
+            title,
+            format: format.map(|ext| ext.trim_start_matches('.')),
+            facts,
             files: vec![FlickerFile {
                 name: suggested_filename,
                 url: format!("/files/{token}"),
@@ -469,6 +565,21 @@ fn handle_file<S: ComicSource>(req: Request, state: &AppState<S>, token: &str) {
         .open_comic(&offer.post_url, &offer.suggested_filename)
     {
         Ok(opened) => {
+            // Flicker files the archive under the offered name, so a CBR offered as a CBZ
+            // would be rejected after the whole download. Stop early; the next search is right.
+            if let Some(ext) = comic_ext(&opened.filename)
+                && comic_ext(&offer.suggested_filename) != Some(ext)
+            {
+                state.remember_format(&offer.post_url, ext);
+                let _ = respond_json(
+                    req,
+                    502,
+                    &serde_json::json!({
+                        "error": format!("This copy is a {ext} file, not the type offered. Search again.")
+                    }),
+                );
+                return;
+            }
             let mut headers = Vec::new();
             if let Ok(ct) = Header::from_bytes("Content-Type", opened.content_type) {
                 headers.push(ct);
@@ -509,47 +620,76 @@ fn respond_json<T: Serialize>(req: Request, status: u16, payload: &T) -> Result<
     req.respond(resp).context("Failed to send HTTP response")
 }
 
-/// Formats a GetComics post title into a Robin-friendly `.cbz`/`.cbr` filename.
-pub fn suggested_comic_filename(post_title: &str) -> (String, String) {
-    suggested_comic_filename_with_hints(post_title, None, None)
+/// Also accepts a volume number after the series name (`Sky Vol. 3 #2` for `Sky`).
+fn is_requested_issue(post_title: &str, series: &str, issue: &str) -> bool {
+    utils::match_title_to_issue(post_title, series, issue, true)
+        || utils::parse_comic_filename_detailed(post_title, true).is_some_and(|p| {
+            let (name, volume) = utils::split_series_volume(&p.series);
+            volume.is_some()
+                && utils::normalize_comic_name(&name) == utils::normalize_comic_name(series)
+                && p.issue == utils::normalize_issue(issue)
+        })
 }
 
-fn suggested_comic_filename_with_hints(
-    post_title: &str,
-    series_start_year_hint: Option<&str>,
-    fallback_year_hint: Option<&str>,
-) -> (String, String) {
-    let ext = if post_title.to_lowercase().contains(".cbr") {
+fn comic_ext(filename: &str) -> Option<&'static str> {
+    let lower = filename.to_lowercase();
+    [".cbz", ".cbr"].into_iter().find(|ext| lower.ends_with(ext))
+}
+
+/// Used only when the archive itself could not be checked.
+fn guess_ext(post_title: &str) -> &'static str {
+    if post_title.to_lowercase().contains(".cbr") {
         ".cbr"
     } else {
         ".cbz"
-    };
-    let format = ext.trim_start_matches('.').to_string();
+    }
+}
 
+/// Returns the title, file name and facts of a single issue, using only the post title.
+///
+/// Flicker reads two different years in one name as a conflict, so a series start year goes
+/// in `volume` and the title and file name keep only the year of the issue.
+fn describe_issue(post_title: &str, ext: &str) -> (String, String, ComicFacts) {
+    let Some(parsed) = utils::parse_comic_filename_detailed(post_title, true)
+        .filter(|p| !p.series.is_empty())
+    else {
+        let name = suggested_comic_filename(post_title, ext);
+        return (post_title.to_string(), name, ComicFacts::default());
+    };
+    let (series, volume) = utils::split_series_volume(&parsed.series);
+    let year = parsed.year.as_deref();
+    let name = utils::format_comic_name(&parsed.series, None, &parsed.issue, year, ext);
+    let title = if parsed.series_start_year.is_some() {
+        name.trim_end_matches(ext).to_string()
+    } else {
+        post_title.to_string()
+    };
+    let facts = ComicFacts {
+        series: Some(series),
+        issue: Some(parsed.issue),
+        volume: volume.or(parsed.series_start_year),
+        year: year.and_then(|y| y.parse().ok()),
+    };
+    (title, name, facts)
+}
+
+/// Formats a GetComics post title into a Robin-friendly filename ending in `ext`.
+pub fn suggested_comic_filename(post_title: &str, ext: &str) -> String {
     if let Some((series, vol, subtitle, year)) = utils::parse_volume_filename(post_title) {
         let yr = if utils::is_valid_year(&year) {
             year.as_str()
         } else {
-            fallback_year_hint.unwrap_or("Unknown")
+            "Unknown"
         };
-        return (
-            utils::format_volume_name(&series, &vol, &subtitle, yr, ext),
-            format,
-        );
+        return utils::format_volume_name(&series, &vol, &subtitle, yr, ext);
     }
 
     if let Some(parsed) = utils::parse_comic_filename_detailed(post_title, false)
         && !parsed.series.is_empty()
     {
-        let start = parsed
-            .series_start_year
-            .as_deref()
-            .or(series_start_year_hint);
-        let year = parsed.year.as_deref().or(fallback_year_hint);
-        return (
-            utils::format_comic_name(&parsed.series, start, &parsed.issue, year, ext),
-            format,
-        );
+        let start = parsed.series_start_year.as_deref();
+        let year = parsed.year.as_deref();
+        return utils::format_comic_name(&parsed.series, start, &parsed.issue, year, ext);
     }
 
     let base = utils::sanitize_filename_component(post_title);
@@ -558,7 +698,7 @@ fn suggested_comic_filename_with_hints(
     } else {
         base
     };
-    (format!("{stem}{ext}"), format)
+    format!("{stem}{ext}")
 }
 
 /// Sniffs leading archive bytes to verify a real ZIP/CBZ or RAR/CBR file (rejecting HTML pages).
@@ -598,6 +738,114 @@ mod tests {
         payload: Vec<u8>,
     }
 
+    const CBR: &[u8] = b"Rar!\x1a\x07\x01\x00pages";
+
+    /// A source whose files cannot be checked during a search.
+    struct Unchecked(MockSource);
+
+    impl ComicSource for Unchecked {
+        fn search_comics(&self, query: &str) -> Result<Vec<(String, String)>> {
+            self.0.search_comics(query)
+        }
+        fn open_comic(&self, post_url: &str, name: &str) -> Result<OpenedComic> {
+            self.0.open_comic(post_url, name)
+        }
+        fn check_format(&self, _post_url: &str) -> Option<&'static str> {
+            None
+        }
+    }
+
+    fn posts(titles: &[&str]) -> Result<Vec<(String, String)>, String> {
+        Ok(titles
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.to_string(), format!("https://getcomics.org/post-{i}/")))
+            .collect())
+    }
+
+    fn comic_offers(base: &str, mut wish: Value) -> Vec<Value> {
+        wish["want"] = "comic".into();
+        let resp: Value = reqwest::blocking::Client::new()
+            .post(format!("{base}/search"))
+            .json(&wish)
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+        resp["offers"].as_array().unwrap().clone()
+    }
+
+    #[test]
+    fn test_cbr_is_offered_and_delivered_as_cbr() {
+        let base = start_test_server(
+            MockSource { results: posts(&["Sky #2 (2021)"]), payload: CBR.to_vec() },
+            None,
+        );
+        let offers = comic_offers(&base, serde_json::json!({"series":"Sky","issue":"2"}));
+        assert_eq!(offers[0]["format"], "cbr");
+        assert_eq!(offers[0]["files"][0]["name"], "Sky #002 (2021).cbr");
+        let url = offers[0]["files"][0]["url"].as_str().unwrap();
+        let file = reqwest::blocking::get(format!("{base}{url}")).unwrap();
+        assert_eq!(file.status().as_u16(), 200);
+        assert_eq!(file.bytes().unwrap().as_ref(), CBR);
+    }
+
+    #[test]
+    fn test_wrong_guess_stops_before_download_and_next_search_is_right() {
+        let base = start_test_server(
+            Unchecked(MockSource { results: posts(&["Sky #2 (2021)"]), payload: CBR.to_vec() }),
+            None,
+        );
+        let wish = serde_json::json!({"series":"Sky","issue":"2"});
+        let first = comic_offers(&base, wish.clone());
+        assert!(first[0]["format"].is_null());
+        let url = first[0]["files"][0]["url"].as_str().unwrap();
+        let file = reqwest::blocking::get(format!("{base}{url}")).unwrap();
+        assert_eq!(file.status().as_u16(), 502);
+
+        let second = comic_offers(&base, wish);
+        assert_eq!(second[0]["format"], "cbr");
+        let url = second[0]["files"][0]["url"].as_str().unwrap();
+        let file = reqwest::blocking::get(format!("{base}{url}")).unwrap();
+        assert_eq!(file.status().as_u16(), 200);
+    }
+
+    #[test]
+    fn test_facts_come_from_the_post_and_not_the_wish() {
+        let base = start_test_server(
+            MockSource {
+                results: posts(&[
+                    "Doctor Strange #9 (2026)",
+                    "Doctor Strange #9",
+                    "Doctor Strange Vol. 4 #9 (2019)",
+                    "Doctor Strange (2018) #9 (2019)",
+                    "Doctor Strange Epic Collection Vol. 9 – The Vampiric Verses (2021)",
+                ]),
+                payload: b"PK\x03\x04comic".to_vec(),
+            },
+            None,
+        );
+        let offers = comic_offers(
+            &base,
+            serde_json::json!({"series":"Doctor Strange","issue":"9","volume":"2018","year":2018}),
+        );
+        let seen: Vec<_> = offers
+            .iter()
+            .map(|o| (o["files"][0]["name"].as_str().unwrap(), &o["volume"], &o["year"]))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("Doctor Strange #009 (2026).cbz", &Value::Null, &Value::from(2026)),
+                ("Doctor Strange #009.cbz", &Value::Null, &Value::Null),
+                ("Doctor Strange Vol. 4 #009 (2019).cbz", &Value::from("4"), &Value::from(2019)),
+                ("Doctor Strange #009 (2019).cbz", &Value::from("2018"), &Value::from(2019)),
+            ]
+        );
+        assert!(offers.iter().all(|o| o["series"] == "Doctor Strange" && o["issue"] == "9"));
+        assert_eq!(offers[3]["title"], "Doctor Strange #009 (2019)");
+    }
+
     impl ComicSource for MockSource {
         fn search_comics(&self, _query: &str) -> Result<Vec<(String, String)>> {
             match &self.results {
@@ -616,9 +864,13 @@ mod tests {
                 filename: replace_comic_ext(suggested_filename, ext),
             })
         }
+
+        fn check_format(&self, _post_url: &str) -> Option<&'static str> {
+            sniff_comic_header(&self.payload).map(|(_, ext)| ext)
+        }
     }
 
-    fn start_test_server(source: MockSource, key: Option<&str>) -> String {
+    fn start_test_server(source: impl ComicSource, key: Option<&str>) -> String {
         let server = Server::http("127.0.0.1:0").unwrap();
         let addr = server.server_addr().to_string();
         let cfg = FlickerConfig {
@@ -771,10 +1023,10 @@ mod tests {
             .json()
             .unwrap();
         let offers = resp["offers"].as_array().unwrap();
-        // Pack filtered out; exact issue #2 ranked first with volume start year preserved.
+        // Pack filtered out; exact issue #2 ranked first, without the wish's volume.
         assert_eq!(offers.len(), 2);
         assert_eq!(offers[0]["title"], "Sky #2 (2021)");
-        assert_eq!(offers[0]["files"][0]["name"], "Sky (2020) #002 (2021).cbz");
+        assert_eq!(offers[0]["files"][0]["name"], "Sky #002 (2021).cbz");
     }
 
     #[test]
