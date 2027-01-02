@@ -51,8 +51,8 @@ You can run the downloader as a Flicker custom source (`Your own source` in Flic
 In Flicker, add **Your own source** pointing to `http://127.0.0.1:8741` (and the same key if set). The connector implements:
 
 - `GET /hello` — returns `{"name": "GetComics"}`
-- `POST /search` — searches GetComics for `want: "read"` or `want: "comic"` (supporting `series`, `issue`, `volume`, `year`, and `title`, filtering multi-issue packs on `want: "comic"`, and returning empty offers for `"listen"`) with Robin-friendly filenames and local `/files/<id>` links
-- `GET /files/<id>` — resolves the GetComics/MediaFire/Pixeldrain mirror on demand, verifies ZIP/RAR comic headers, and streams the `.cbz`/`.cbr` back to Flicker
+- `POST /search` — searches GetComics for `want: "read"` or `want: "comic"` (supporting `series`, `issue`, `volume`, `year`, and `title`, filtering multi-issue packs on `want: "comic"`, and returning empty offers for `"listen"`) with Robin-friendly filenames and local `/files/<id>` links. Before answering, it reads the first bytes of up to three best matches (for at most 20 seconds) to label them `.cbz` or `.cbr` correctly. For comics it also sends `series`, `issue`, `volume` and `year`, taken only from the post title
+- `GET /files/<id>` — resolves the GetComics/MediaFire/Pixeldrain mirror on demand, verifies ZIP/RAR comic headers, and streams the `.cbz`/`.cbr` back to Flicker. Answers `502` if the file is not the type that was offered; searching again corrects it
 
 ## Tests
 

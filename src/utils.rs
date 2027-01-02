@@ -324,6 +324,18 @@ pub fn parse_comic_filename_detailed(filename: &str, ignore_packs: bool) -> Opti
     })
 }
 
+/// Splits a trailing volume number off a series name (`"Sky Vol. 3"` -> `("Sky", Some("3"))`).
+pub fn split_series_volume(series: &str) -> (String, Option<String>) {
+    if let Some(cap) = VOL_RE.captures(series) {
+        let full = cap.get(0).unwrap();
+        let name = trim_series_name(&series[..full.start()]);
+        if !name.is_empty() && series[full.end()..].trim().is_empty() {
+            return (name, Some(normalize_issue(&cap[2])));
+        }
+    }
+    (series.to_string(), None)
+}
+
 /// Returns `(series, issue, year)` where `year` is `"Unknown"` if not found.
 pub fn parse_comic_filename(
     filename: &str,

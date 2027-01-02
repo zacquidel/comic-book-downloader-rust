@@ -43,6 +43,13 @@ pub struct DownloadProgress {
     pub eta_secs: u64,
 }
 
+/// What plain HTTP could tell about a download link.
+pub enum HttpLink {
+    Direct(String),
+    Dead,
+    Unknown,
+}
+
 #[derive(Clone)]
 pub struct Downloader {
     client: Client,
@@ -122,6 +129,16 @@ impl Downloader {
 
     pub fn resolve_dlds(&self, url: &str) -> Result<Option<String>> {
         // Fast path: check direct HTTP redirects & headers first.
+        match self.resolve_http(url) {
+            HttpLink::Direct(direct) => Ok(Some(direct)),
+            HttpLink::Dead => Ok(None),
+            // Fallback: headless Chromium/Chrome/Edge via Chrome DevTools Protocol (CDP).
+            HttpLink::Unknown => resolve_via_cdp(&self.client, url),
+        }
+    }
+
+    /// Resolves a link using redirects and headers only, without starting a browser.
+    pub fn resolve_http(&self, url: &str) -> HttpLink {
         if let Ok(resp) = self
             .client
             .get(url)
@@ -146,7 +163,7 @@ impl Downloader {
 
             // Dead or forbidden direct file on host — don't return it or waste time on CDP.
             if status.as_u16() == 404 || status.as_u16() == 410 {
-                return Ok(None);
+                return HttpLink::Dead;
             }
 
             let path_no_query = final_url
@@ -164,12 +181,12 @@ impl Downloader {
                     || final_url.contains("pixeldrain.com/")
                     || final_url.contains("mediafire.com/"))
             {
-                return Ok(None);
+                return HttpLink::Dead;
             }
 
             if status.is_success() {
                 if let Some(pd_api) = rewrite_pixeldrain_url(&final_url) {
-                    return Ok(Some(pd_api));
+                    return HttpLink::Direct(pd_api);
                 }
 
                 if (final_url.contains("mediafire.com/file/")
@@ -178,7 +195,7 @@ impl Downloader {
                     && let Ok(html) = resp.text()
                     && let Some(mf_direct) = extract_mediafire_direct_url(&html)
                 {
-                    return Ok(Some(mf_direct));
+                    return HttpLink::Direct(mf_direct);
                 }
 
                 let is_binary_ct = ct.contains("application/octet-stream")
@@ -187,13 +204,12 @@ impl Downloader {
                     || ct.contains("application/vnd.rar");
 
                 if cd.contains("attachment") || is_binary_ct || is_archive_ext {
-                    return Ok(Some(final_url));
+                    return HttpLink::Direct(final_url);
                 }
             }
         }
 
-        // Fallback: headless Chromium/Chrome/Edge via Chrome DevTools Protocol (CDP).
-        resolve_via_cdp(&self.client, url)
+        HttpLink::Unknown
     }
 
     /// Opens a streaming HTTP response for a resolved direct download URL,
